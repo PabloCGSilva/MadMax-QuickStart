@@ -7,7 +7,7 @@
 #include <cstring>
 #include "MinHook.h"
 
-#define QS_VERSION "0.1.0-beta1 (GOG + Steam)"
+#define QS_VERSION "0.1.0-beta2 (GOG + Steam)"
 
 static char g_dir[MAX_PATH];                            // the folder this plugin is in, with the last backslash
 static ULONGLONG g_t0;
@@ -56,7 +56,8 @@ static bool (*o_Request)(void*, unsigned);
 static bool h_Request(void* p, unsigned id) { bool r = o_Request(p, id); static unsigned last; if (g_watch && (r || id != last)) Log("menu: transition %08X asked: %d", id, r); last = id; return r; }
 static void (*o_Activate)(void*, void*);
 static unsigned long long Offset(void* p, void* node) { __try { return (uint8_t*)node - **(uint8_t***)p; } __except (EXCEPTION_EXECUTE_HANDLER) { return (unsigned long long)node; } }
-static void h_Activate(void* p, void* node) { if (g_watch) Log("menu: state %llX on", Offset(p, node)); o_Activate(p, node); }
+static volatile bool g_menuMode;                         // while the sound is put in the main menu's mode
+static void h_Activate(void* p, void* node) { if (g_menuMode) { if (g_watch) Log("menu: main menu not shown"); return; } if (g_watch) Log("menu: state %llX on", Offset(p, node)); o_Activate(p, node); }
 
 static const unsigned START_SAVE_ENUMERATION = 0xCFF8DFFA;      // the event the menu posts after "press any key"
 static bool g_done;
@@ -72,17 +73,25 @@ static uint64_t NodeCount(void* g)          { return ((uint64_t (*)(void*))g_b->
 static void* NodeAt(void* g, uint64_t i)    { return ((void* (*)(void*, uint64_t))g_b->f[F_nodeAt])(g, i); }
 static unsigned NodeClass(void* n)          { return *(unsigned*)n; }
 static bool Follow(void* p, void* n, unsigned exit) { return ((bool (*)(void*, void*, unsigned))g_b->f[F_follow])(p, n, exit); }   // the links of one exit of a node
-static const unsigned RESUME_GAME = 0xA68F8186, NEXT = 0x95BBDCAD, HIDDEN = 0x8F950285, SCREEN = 0x830F13D0, WRITE = 0x4438ED3B;
-static const int NODES = 444, LEGAL = 222, MAIN_MENU = 230, LOADING = 233, LEGAL_OFF = 244;
+static const unsigned RESUME_GAME = 0xA68F8186, NEXT = 0x95BBDCAD, SENT = 0xBE938FCE, HIDDEN = 0x8F950285, SCREEN = 0x830F13D0, EVENT = 0x012D8210, WRITE = 0x4438ED3B;
+static const int NODES = 444, LEGAL = 222, MAIN_MENU = 230, LOADING = 233, LEGAL_OFF = 244, MENU_PREP = 170;
 static volatile int g_resume;                           // "Resume game": 1 = asked, 2 = done, 3 = not possible
 static volatile bool g_holdVideo, g_holdEvent;          // only between the end of the first load and the start of the save's load
 static volatile int g_holdLoad;                         // 1 = from "Resume game" on, 2 = the save is loading, 3 = loaded, 0 = off
 static void (*o_MenuUpdate)(void*);
 static bool IsStateMachine(void* p) { __try { void* g = *(void**)p; return g && NodeCount(g) == NODES; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; } }
+// Before the main menu shows, the game puts its sound in the menu's mode ("flowmode_frontend"). The world stays silent if that never happened
+// (0.1.0-beta1), so the step is followed here too, without showing the menu. True once the sound had a moment to notice.
+static bool MenuSound(void* p) {
+    static ULONGLONG at; if (at) return GetTickCount64() - at >= 400; if (!IsStateMachine(p)) return false; at = GetTickCount64();
+    __try { void* n = NodeAt(*(void**)p, MENU_PREP); if (NodeClass(n) != EVENT) { Log("menu: no sound step"); return false; } g_menuMode = true; bool r = Follow(p, n, SENT); g_menuMode = false; Log("menu: sound in the menu's mode %d", r); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { g_menuMode = false; Log("menu: sound fault"); }
+    return false;
+}
 static void Resume(void* p) {
     __try {
         void* g = *(void**)p; if (!g || NodeCount(g) != NODES) return; void *n = NodeAt(g, MAIN_MENU), *l = NodeAt(g, LEGAL), *s = NodeAt(g, LEGAL_OFF);
-        if (NodeClass(NodeAt(g, LOADING)) != SCREEN || NodeClass(n) != SCREEN || NodeClass(l) != SCREEN || NodeClass(s) != WRITE) { Log("the menu is not the one expected"); g_resume = 3; return; }
+        if (NodeClass(NodeAt(g, LOADING)) != SCREEN || NodeClass(n) != SCREEN || NodeClass(l) != SCREEN || NodeClass(s) != WRITE || NodeClass(NodeAt(g, MENU_PREP)) != EVENT) { Log("the menu is not the one expected"); g_resume = 3; return; }
         g_resume = 2; g_holdLoad = 1; bool a = Follow(p, s, NEXT), r = Follow(p, n, RESUME_GAME); Log("menu: legal screen off %d, resume game %d", a, r);
     } __except (EXCEPTION_EXECUTE_HANDLER) { g_resume = 3; g_holdLoad = 0; Log("menu: fault"); }
 }
@@ -105,7 +114,7 @@ static void LoadingScreen(void* p) {
     if (g_holdLoad != 3 || GetTickCount64() - g_loadedAt < 2000 || !IsStateMachine(p)) return;
     void* n = NodeAt(*(void**)p, LOADING); g_holdLoad = 0; bool on = IsActive(p, n); Log("menu: loading screen off (on %d)", on); if (on) o_Screen(p, n, OFF);
 }
-static void h_MenuUpdate(void* p) { if (g_resume == 1) Resume(p); if (g_holdLoad) LoadingScreen(p); o_MenuUpdate(p); }
+static void h_MenuUpdate(void* p) { bool ready = (g_holdEvent || g_resume == 1) && MenuSound(p); if (g_resume == 1 && ready) Resume(p); if (g_holdLoad) LoadingScreen(p); o_MenuUpdate(p); }
 // The legal screen starts the logo video when it is gone: not this time.
 static bool (*o_OnOff)(void*, void*, unsigned);
 static bool h_OnOff(void* p, void* node, unsigned which) {
@@ -171,7 +180,7 @@ static bool Hook(const char* name, int i, void* to, void** from) {
 }
 static DWORD WINAPI SoundLater(void*) {
     for (int i = 0; i < 600; i++, Sleep(50)) if (HMODULE m = GetModuleHandleA("fmod_event64.dll")) {
-        void* f = (void*)GetProcAddress(m, "FMOD_EventSystem_Update"); MH_STATUS s = f ? MH_CreateHook(f, (void*)h_SoundUpdate, (void**)&o_SoundUpdate) : MH_UNKNOWN; if (s == MH_OK) s = MH_EnableHook(f);
+        void* f = (void*)GetProcAddress(m, "?update@EventSystem@FMOD@@QEAA?AW4FMOD_RESULT@@XZ"); MH_STATUS s = f ? MH_CreateHook(f, (void*)h_SoundUpdate, (void**)&o_SoundUpdate) : MH_UNKNOWN; if (s == MH_OK) s = MH_EnableHook(f);
         if (s != MH_OK) Log("test volume: %s", MH_StatusToString(s)); return 0;
     }
     return 0;
@@ -180,11 +189,10 @@ static DWORD WINAPI SoundLater(void*) {
 static void Start() {
     if (MH_Initialize() != MH_OK) { Log("MinHook failed"); return; }
     if (!Hook("menu", F_menuUpdate, (void*)h_MenuUpdate, (void**)&o_MenuUpdate) || !Hook("menu screens", F_follow, (void*)h_OnOff, (void**)&o_OnOff) || !Hook("menu events", F_event, (void*)h_Event, (void**)&o_Event)
-        || !Hook("menu relay", F_relay, (void*)h_Relay, (void**)&o_Relay) || !Hook("menu screen on/off", F_screen, (void*)h_Screen, (void**)&o_Screen)) { Log("off"); return; }
+        || !Hook("menu relay", F_relay, (void*)h_Relay, (void**)&o_Relay) || !Hook("menu screen on/off", F_screen, (void*)h_Screen, (void**)&o_Screen) || !Hook("menu state", F_activate, (void*)h_Activate, (void**)&o_Activate)) { Log("off"); return; }
     if (g_watch) {
         Hook("events", F_post, (void*)h_Post, (void**)&o_Post);
         Hook("menu request", F_request, (void*)h_Request, (void**)&o_Request);
-        Hook("menu state", F_activate, (void*)h_Activate, (void**)&o_Activate);
     }
     if (g_b == &BUILDS[0] ? !Hook("state change", F_changeState, (void*)h_ChangeState, (void**)&o_ChangeState) : !Hook("game update", F_changeState, (void*)h_GameUpdate, (void**)&o_GameUpdate)) return;
     if (g_volume < 1.f) CloseHandle(CreateThread(nullptr, 0, SoundLater, nullptr, 0, nullptr));
